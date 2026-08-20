@@ -106,7 +106,7 @@ def make_future_day_dp_df(df, day_start):
         out = out[["Demand", "PV", "Buy_Price", "Sell_Price"]]
     return out
 
-def simulate_one_day_with_real_system(system, df_day_real, p_batt_request_kw, dt_s=3600.0):
+def simulate_one_day_with_real_system(system, df_day_real, p_batt_request_kw, dt_s=3600.0, efc_eol=None):
     dt_h = dt_s / 3600.0
     out = df_day_real.copy()
     n = len(out)
@@ -131,7 +131,23 @@ def simulate_one_day_with_real_system(system, df_day_real, p_batt_request_kw, dt
         env_power_limit_charge[i] = float(system.get_step_power_limit_kw("charge"))
         env_power_limit_discharge[i] = float(system.get_step_power_limit_kw("discharge"))
 
-        step_out = system.step(float(p_batt_request_kw[i]), dt_s=dt_s)
+
+        # Battery retirement at EOL
+        if (
+            efc_eol is not None
+            and float(system.pack.cell.efc_cycle) >= efc_eol
+        ):
+            p_request = 0.0
+        else:
+            p_request = float(p_batt_request_kw[i])
+
+        step_out = system.step(
+            p_request,
+            dt_s=dt_s
+        )
+
+
+        # step_out = system.step(float(p_batt_request_kw[i]), dt_s=dt_s)
         p_app[i] = float(step_out["p_applied_sys_kw"])
         soc[i] = float(step_out["soc_after"])
         env_power_limit[i] = float(step_out["p_envelope_limit_sys_kw"])  # 与请求同向
@@ -187,6 +203,7 @@ def run_rolling_5y(
     check_search_window=False,   # 若 True：校准时对 make_search_window_df 的 out 做自检（过去=真实，未来=预测）
     use_calibrated_lambda_only=False,  # 若 True：禁用“每日 bisect 求 λ”，仅在校准日更新 λ，其余日直接用上次校准的 λ 生成次日策略
     return_calibration_log=False,      # 若 True：同时返回 (res, calib_log_df)
+    control_mode = "da_mpc",
 ):
     """
     滚动仿真：每日用 Demand_Predicted/PV_Predicted 做 DP 求 p_plan，再用真实 Demand/PV 做 step 算成本。
@@ -201,6 +218,12 @@ def run_rolling_5y(
        排查：对比两 run 的 lambda_star、p_batt_applied_kw、efc_used；可试调大 EFC_EOL 或减小 safety_margin。
     3) 动作/网格过粗导致策略被量化成相同：排查：看单日 out_dp['P_applied_opt_kW'] 是否在两种输入下明显不同。
     """
+
+    if control_mode not in ["da_mpc", "conventional_mpc"]:
+        raise ValueError(
+            "control_mode must be 'da_mpc' or 'conventional_mpc'"
+        )
+    
     df = df_raw.copy()
     df["datetime_utc"] = pd.to_datetime(df["datetime_utc"])
     df = df.set_index("datetime_utc").sort_index()
@@ -268,70 +291,91 @@ def run_rolling_5y(
                 err_msg="DP input PV must come from PV_Predicted (no leakage)."
             )
 
-        # === A) 求当日 λ（可选） ===
-        # 默认：每日用 bisect 求一个“日预算对应的 λ”，然后校准日可能再覆盖成“校准后的 λ”
-        # use_calibrated_lambda_only=True 时：禁用每日 bisect；仅在需要校准时更新 lam_prev；生成次日策略时直接用 lam_prev
+
+        # ============================================================
+        # Controller selection
+        # ============================================================
+
         best_day = None
-        if (not use_calibrated_lambda_only) or (lam_prev is None):
-            if day_idx == 0 or lam_prev is None:
-                best_day = bisect_lambda_for_efc_budget_vectorized(
-                    df_day_dp, system, soc_grid, actions,
-                    next_idx, p_applied, delta_efc,
-                    target_efc=float(EFC_budget_day),
-                    dt_s=dt_s,
-                    terminal_equal_init=terminal_equal_init,
-                    allow_export=allow_export,
-                    max_iter=20,
-                    tol=1e-4
-                )
-            else:
-                best_day = bisect_lambda_warm_start(
-                    df_day_dp, system, soc_grid, actions,
-                    next_idx, p_applied, delta_efc,
-                    target_efc=float(EFC_budget_day),
-                    lam_init=float(lam_prev),
-                    lam_expand=lam_expand_day,
-                    dt_s=dt_s,
-                    terminal_equal_init=terminal_equal_init,
-                    allow_export=allow_export,
-                    max_iter=max_iter_day,
-                    tol=1e-4
-                )
+        do_calib = False
 
-            lam_star = float(best_day["lam"])
-            lam_calib = lam_star  # 非校准日沿用当日 λ
+        if control_mode == "conventional_mpc":
+
+            # --------------------------------------------------------
+            # Conventional MPC:
+            # No degradation penalty
+            # No EFC-budget allocation
+            # No lambda calibration
+            # --------------------------------------------------------
+            lam_star = 0.0
+            lam_calib = 0.0
+        
         else:
-            # 已经有“上次校准 λ”：先占位，后面若 do_calib 会更新 lam_star/lam_calib
-            lam_star = float(lam_prev)
-            lam_calib = float(lam_prev)
+            # Control_mode = "da_mpc"
+            # === A) 求当日 λ（可选） ===
+            # 默认：每日用 bisect 求一个“日预算对应的 λ”，然后校准日可能再覆盖成“校准后的 λ”
+            # use_calibrated_lambda_only=True 时：禁用每日 bisect；仅在需要校准时更新 lam_prev；生成次日策略时直接用 lam_prev
+            best_day = None
+            if (not use_calibrated_lambda_only) or (lam_prev is None):
+                if day_idx == 0 or lam_prev is None:
+                    best_day = bisect_lambda_for_efc_budget_vectorized(
+                        df_day_dp, system, soc_grid, actions,
+                        next_idx, p_applied, delta_efc,
+                        target_efc=float(EFC_budget_day),
+                        dt_s=dt_s,
+                        terminal_equal_init=terminal_equal_init,
+                        allow_export=allow_export,
+                        max_iter=20,
+                        tol=1e-4
+                    )
+                else:
+                    best_day = bisect_lambda_warm_start(
+                        df_day_dp, system, soc_grid, actions,
+                        next_idx, p_applied, delta_efc,
+                        target_efc=float(EFC_budget_day),
+                        lam_init=float(lam_prev),
+                        lam_expand=lam_expand_day,
+                        dt_s=dt_s,
+                        terminal_equal_init=terminal_equal_init,
+                        allow_export=allow_export,
+                        max_iter=max_iter_day,
+                        tol=1e-4
+                    )
 
-        # ====== B) weekly calibration: 用过去几周 + 明天（长窗口）校准 λ ======
-        # 只校准 lam_prev，让 λ 不被一天预测噪声带偏
-        do_calib = (calib_every_days is not None) and (calib_every_days > 0) and (day_idx % calib_every_days == 0)
+                lam_star = float(best_day["lam"])
+                lam_calib = lam_star  # 非校准日沿用当日 λ
+            else:
+                # 已经有“上次校准 λ”：先占位，后面若 do_calib 会更新 lam_star/lam_calib
+                lam_star = float(lam_prev)
+                lam_calib = float(lam_prev)
 
-        if do_calib:
-            df_win_long = make_search_window_df(df, day_start, past_weeks=past_weeks, check_output=check_search_window)
-            window_hours = len(df_win_long) * (dt_s / 3600.0)
+            # ====== B) weekly calibration: 用过去几周 + 明天（长窗口）校准 λ ======
+            # 只校准 lam_prev，让 λ 不被一天预测噪声带偏
+            do_calib = (calib_every_days is not None) and (calib_every_days > 0) and (day_idx % calib_every_days == 0)
 
-            # 关键：长窗口的 EFC 目标要按“每天预算 * 窗口长度/24”换算
-            target_efc_long = float(EFC_budget_day) * (window_hours / 24.0)
+            if do_calib:
+                df_win_long = make_search_window_df(df, day_start, past_weeks=past_weeks, check_output=check_search_window)
+                window_hours = len(df_win_long) * (dt_s / 3600.0)
 
-            best_calib = bisect_lambda_warm_start(
-                df_win_long, system, soc_grid, actions,
-                next_idx, p_applied, delta_efc,
-                target_efc=float(target_efc_long),
-                lam_init=float(lam_star),          # 用今天的 λ 作为校准初值
-                lam_expand=lam_expand_calib,
-                dt_s=dt_s,
-                terminal_equal_init=terminal_equal_init,
-                allow_export=allow_export,
-                max_iter=max_iter_calib,
-                tol=1e-3
-            )
-            lam_star = float(best_calib["lam"])   # 用校准后的 λ 覆盖
-            lam_calib = lam_star
+                # 关键：长窗口的 EFC 目标要按“每天预算 * 窗口长度/24”换算
+                target_efc_long = float(EFC_budget_day) * (window_hours / 24.0)
 
-        lam_prev = lam_star
+                best_calib = bisect_lambda_warm_start(
+                    df_win_long, system, soc_grid, actions,
+                    next_idx, p_applied, delta_efc,
+                    target_efc=float(target_efc_long),
+                    lam_init=float(lam_star),          # 用今天的 λ 作为校准初值
+                    lam_expand=lam_expand_calib,
+                    dt_s=dt_s,
+                    terminal_equal_init=terminal_equal_init,
+                    allow_export=allow_export,
+                    max_iter=max_iter_calib,
+                    tol=1e-3
+                )
+                lam_star = float(best_calib["lam"])   # 用校准后的 λ 覆盖
+                lam_calib = lam_star
+
+            lam_prev = lam_star
 
 
         # 2) 固定 λ*，只对未来一天（预测 demand/pv）求策略
@@ -350,7 +394,7 @@ def run_rolling_5y(
         if "Price" in df_day_real.columns and "Buy_Price" not in df_day_real.columns:
             df_day_real["Buy_Price"] = df_day_real["Price"]
             df_day_real["Sell_Price"] = df_day_real["Price"]
-        out_sim = simulate_one_day_with_real_system(system, df_day_real, p_plan, dt_s=dt_s)
+        out_sim = simulate_one_day_with_real_system(system, df_day_real, p_plan, dt_s=dt_s, efc_eol=EFC_EOL)
         efc_used_real_day = float(system.pack.cell.efc_cycle) - float(EFC_used_total)
 
         out_sim["lambda_star"] = lam_star
@@ -376,7 +420,29 @@ def run_rolling_5y(
 
     res = pd.concat(all_days_out, axis=0)
     res = res.reset_index().rename(columns={"index": "datetime_utc"})
-    calib_log_df = pd.DataFrame(calib_log_rows).sort_values("day_start").reset_index(drop=True)
+
+    # Conventional MPC does not perform lambda calibration,
+    # so calib_log_rows can be empty.
+    if len(calib_log_rows) > 0:
+        calib_log_df = (
+            pd.DataFrame(calib_log_rows)
+            .sort_values("day_start")
+            .reset_index(drop=True)
+        )
+    else:
+        calib_log_df = pd.DataFrame(columns=[
+            "day_start",
+            "past_weeks",
+            "window_hours",
+            "target_efc_day",
+            "target_efc_long",
+            "lambda_before_calib",
+            "lambda_after_calib",
+            "dp_efc_long",
+            "efc_used_real_day",
+        ])
+
+    # calib_log_df = pd.DataFrame(calib_log_rows).sort_values("day_start").reset_index(drop=True)
     if return_calibration_log:
         return res, calib_log_df
     return res
