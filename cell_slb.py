@@ -839,9 +839,6 @@ class CellSLB:
     Physics-based cell model:
     - Energy-based SOC (from integrated measured V/I)
     - Step power limits derived from data (max avg power over dt window vs SOC)
-    Sign convention:
-      - raw current i [A] from data: positive = charge, negative = discharge (as in many cyclers)
-      - power p = v * i [W]: positive = charging into cell, negative = discharging out of cell
     """
     # df: pd.DataFrame                # Use the dataset in initialization state!!
     # data_folder: str
