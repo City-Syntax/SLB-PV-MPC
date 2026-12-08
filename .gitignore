@@ -1,0 +1,14 @@
+# Author: Kaifeng ZHU
+# Python bytecode / caches (never commit compiled files)
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Jupyter
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
