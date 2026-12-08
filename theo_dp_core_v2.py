@@ -30,15 +30,15 @@ def _precompute_one_soc_row_cell_efc(j, soc0, system, actions, soh_fixed, dt_s, 
                 system, float(soc0), p_req_sys_kw, soh_fixed, dt_s=dt_s
             )
 
-        # 映射到 SOC 网格：向下取整，避免顶格(0.8)处小幅放电被“四舍五入”回同一格导致 DP 永远不离开
+        # Map onto the SOC grid with floor: rounding would send a small discharge at the top cell (0.8) back to the same grid point, so the DP would never leave it
         soc_next_f = float(soc_next)
         idx = np.searchsorted(soc_grid, soc_next_f, side="right") - 1
         k = int(np.clip(idx, 0, len(soc_grid) - 1))
         next_row[a] = k
         papp_row[a] = float(p_applied_sys_kw)
 
-        # cell-level EFC increment (与你 theo 文件一致：I_mag*dt/(2Q))
-        # 把 applied 系统功率转换成 cell 功率，估算 I
+        # cell-level EFC increment (same convention as the theo file: I_mag*dt/(2Q))
+        # Convert the applied system power into cell power to estimate I
         p_app_sys_w = float(p_applied_sys_kw) * 1000.0
         p_app_pack_w = p_app_sys_w / system.n_packs
         n_cells = system.pack.Ns * system.pack.Np
@@ -54,7 +54,7 @@ def _precompute_one_soc_row_cell_efc(j, soc0, system, actions, soh_fixed, dt_s, 
         R20 = cell.luts["R2"](soh_fixed, float(soc0))
         R_overall = Rint0 + R10 + R20
 
-        # 用 discharge 的公式求 I_mag（充电也用近似同量级，跟你 theo 文件口径保持一致即可）
+        # Use the discharge formula to obtain I_mag (charging is assumed to be of the same order of magnitude, keeping the theo file convention)
         I_mag = current_from_power_discharge(abs(float(p_app_cell_w)), float(Voc0), float(R_overall))
         efc_row[a] = float(I_mag) * dt_h / (2.0 * float(Q_cell))
 
@@ -62,7 +62,7 @@ def _precompute_one_soc_row_cell_efc(j, soc0, system, actions, soh_fixed, dt_s, 
 
 def precompute_tables_parallel_cell_efc(system, soc_grid, actions, soh_fixed, dt_s=3600.0, n_jobs=-1, backend="loky"):
     """
-    actions: 1D (Nact,) 则所有 SOC 共用同一组动作；2D (Nsoc, Nact) 则每行 j 使用 actions[j, :]。
+    actions: 1D (Nact,) means all SOC rows share one action set; 2D (Nsoc, Nact) means row j uses actions[j, :].
     """
     Nsoc = len(soc_grid)
     actions = np.asarray(actions, dtype=np.float32)

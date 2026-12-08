@@ -22,15 +22,15 @@ def build_system(cache_dir: str,
 
 def get_fixed_soh(cell):
     """
-    固定 SOH：用当前 efc_cycle 对 degradation_df 插值得到一个常数。
-    之后整个 Step C 都用这个 soh，不更新 efc_cycle。
+    Fixed SOH: interpolate degradation_df at the current efc_cycle to obtain a constant.
+    The whole of Step C then uses this SOH, without updating efc_cycle.
     """
     return float(np.interp(cell.efc_cycle, cell.degradation_df.index, cell.degradation_df))
 
 def build_global_actions(system, soc_grid, action_grid_size=81):
     """
-    构造全局动作网格：[-Pdis_global_max, +Pch_global_max]
-    取 soc_grid 上的最大 envelope 作为全局边界。
+    Build the global action grid: [-Pdis_global_max, +Pch_global_max]
+    The largest envelope on soc_grid is used as the global bound.
     """
     pch_max_list = [system.get_step_power_limit_kw("charge", soc=float(s)) for s in soc_grid]
     pdis_max_list = [system.get_step_power_limit_kw("discharge", soc=float(s)) for s in soc_grid]
@@ -42,11 +42,11 @@ def build_global_actions(system, soc_grid, action_grid_size=81):
 
 def build_soc_dependent_actions(system, soc_grid, action_grid_size=81, strict_boundary=True):
     """
-    构造与 SOC 相关的动作网格：在每个 soc 下只允许该 SOC 下物理可行的方向。
-    - 在 soc_max：只允许放电和零（充电上限=0），避免满电时 DP 仍选“充电”。
-    - 在 soc_min：只允许充电和零（放电上限=0）。
-    - 中间 SOC：[-p_dis(soc), ..., +p_ch(soc)]。
-    strict_boundary: 若 True，在边界 SOC 将反方向 limit 置 0；若 False，仍用 LUT 给出的小值。
+    Build an SOC-dependent action grid: at each SOC only the physically feasible direction is allowed.
+    - At soc_max: only discharge and zero are allowed (charge limit = 0), so the DP does not keep charging at full SOC.
+    - At soc_min: only charge and zero are allowed (discharge limit = 0).
+    - Intermediate SOC: [-p_dis(soc), ..., +p_ch(soc)].
+    strict_boundary: if True the opposite-direction limit is set to 0 at the boundary SOC; if False the small value from the LUT is kept.
     """
     cell = system.pack.cell
     soc_min = float(cell.soc_min)
@@ -71,14 +71,14 @@ def build_soc_dependent_actions(system, soc_grid, action_grid_size=81, strict_bo
 
 def transition_soc_ah_fixed_soh(system, soc0, p_request_sys_kw, soh_fixed, dt_s=3600.0):
     """
-    纯状态转移：复刻 CellSLB.step() 的 SOC 更新逻辑（Ah/电流），但不修改 cell/system 内部状态。
-    输入：
-      - soc0: 当前 SOC
-      - p_request_sys_kw: 系统功率请求(kW)，charge为正，discharge为负（与你模型一致）
-      - soh_fixed: 固定 SOH
-    输出：
+    Pure state transition: replicates the SOC update of CellSLB.step() (Ah/current) without modifying the internal cell/system state.
+    Inputs:
+      - soc0: current SOC
+      - p_request_sys_kw: requested system power (kW); charge is positive, discharge is negative (matching your model)
+      - soh_fixed: fixed SOH
+    Outputs:
       - soc_next
-      - p_applied_sys_kw: 实际可施加功率(kW)，考虑 envelope + SOC/电压限制
+      - p_applied_sys_kw: power that can actually be applied (kW), after the envelope + SOC/voltage limits
     """
     cell = system.pack.cell
     dt_s = float(dt_s)
@@ -89,7 +89,7 @@ def transition_soc_ah_fixed_soh(system, soc0, p_request_sys_kw, soh_fixed, dt_s=
     n_cells = system.pack.Ns * system.pack.Np
     p_req_cell_w = p_req_pack_w / n_cells
 
-    # 1) envelope 限制（固定 soh_fixed + soc0）
+    # 1) envelope limit (with fixed soh_fixed + soc0)
     if (soc0 < cell.soc_min) or (soc0 > cell.soc_max):
         p_env_applied = 0.0
     else:
@@ -100,7 +100,7 @@ def transition_soc_ah_fixed_soh(system, soc0, p_request_sys_kw, soh_fixed, dt_s=
             p_env_lim = cell.p_max_discharge_interp(soh_fixed, soc0)  # W magnitude
             p_env_applied = -float(np.clip(-p_req_cell_w, 0.0, p_env_lim))
 
-    # 2) LUT 参数
+    # 2) LUT parameters
     Voc0 = cell.luts["Voc"](soh_fixed, soc0)
     Rint0 = cell.luts["Rint"](soh_fixed, soc0)
     R10 = cell.luts["R1"](soh_fixed, soc0)
@@ -109,14 +109,14 @@ def transition_soc_ah_fixed_soh(system, soc0, p_request_sys_kw, soh_fixed, dt_s=
 
     Qa_Ah = max(cell.nominal_capacity_Ah * soh_fixed, 1e-9)
 
-    # 3) SOC/电压限制导致的本步最大可施加功率（与 CellSLB.step 一致）
-    # 所有分支都必须给 I_mag/soc_next/p_cell_applied 赋值，否则 return 时 UnboundLocalError（尤其零功率分支）
+    # 3) Largest power applicable in this step as set by the SOC/voltage limits (same as CellSLB.step)
+    # Every branch must assign I_mag/soc_next/p_cell_applied, otherwise the return raises UnboundLocalError (the zero-power branch in particular)
     p_cell_applied = 0.0
     soc_next = soc0
     I_mag = 0.0
 
     if abs(p_env_applied) < 1e-9:
-        pass   # 已用上面默认值
+        pass   # the defaults above are already set
 
     elif p_env_applied < 0:  # discharge
         I_soc_lim_raw = max(0.0, (soc0 - cell.soc_min) * Qa_Ah * 3600.0 / dt_s)
@@ -134,7 +134,7 @@ def transition_soc_ah_fixed_soh(system, soc0, p_request_sys_kw, soh_fixed, dt_s=
         P_allowed_mag = min(abs(p_env_applied), P_soc_lim)
         p_cell_applied = -P_allowed_mag
 
-        # 反算放电电流幅值
+        # Back-calculate the discharge current magnitude
         from cell_slb import current_from_power_discharge
         I_mag = current_from_power_discharge(P_allowed_mag, Voc0, R_overall)
         I_signed = +I_mag
@@ -162,9 +162,9 @@ def transition_soc_ah_fixed_soh(system, soc0, p_request_sys_kw, soh_fixed, dt_s=
 
 def _precompute_one_soc_row_cell_efc(j, soc, system, actions, soh_fixed, dt_s, soc_grid, Q_cell):
     """
-    计算一个 SOC 网格点 j 的整行查表：
+    Precompute the whole lookup row of one SOC grid point j:
       next_idx[j,:], p_applied[j,:], delta_efc[j,:]
-    delta_efc 用 cell-level：(|I_cell|*dt_h)/(2*Q_cell)
+    delta_efc is cell-level: (|I_cell|*dt_h)/(2*Q_cell)
     """
     Nact = len(actions)
     next_row = np.empty(Nact, dtype=np.int16 if len(soc_grid) < 32767 else np.int32)
@@ -178,7 +178,7 @@ def _precompute_one_soc_row_cell_efc(j, soc, system, actions, soh_fixed, dt_s, s
             system, float(soc), float(p_req), soh_fixed, dt_s=dt_s
         )
 
-        # 向下取整到网格，避免顶格处小幅放电被舍入回同一格
+        # Floor to the grid so a small discharge at the top cell is not rounded back to the same point
         idx = np.searchsorted(soc_grid, float(soc_next), side="right") - 1
         k = int(np.clip(idx, 0, len(soc_grid) - 1))
         next_row[a] = k
@@ -191,9 +191,9 @@ def _precompute_one_soc_row_cell_efc(j, soc, system, actions, soh_fixed, dt_s, s
 
 def precompute_tables_parallel_cell_efc(system, soc_grid, actions, soh_fixed, dt_s=3600.0, n_jobs=-1, backend="loky"):
     """
-    多进程并行预计算（按 SOC 行并行）。
-    actions: 1D (Nact,) 则所有 SOC 共用；2D (Nsoc, Nact) 则每行 j 用 actions[j, :]。
-    返回：next_idx, p_applied, delta_efc（均为 [Nsoc, Nact]）
+    Multi-process precomputation (one worker per SOC row).
+    actions: 1D (Nact,) is shared by all SOC rows; 2D (Nsoc, Nact) means row j uses actions[j, :].
+    Returns: next_idx, p_applied, delta_efc (each of shape [Nsoc, Nact])
     """
     Nsoc = len(soc_grid)
     actions = np.asarray(actions, dtype=np.float32)
@@ -278,7 +278,7 @@ def solve_for_lambda_numba(
     soc0 = float(system.soc)
     j0 = int(np.argmin(np.abs(soc_grid - soc0)))
 
-    # dtype 准备（Numba 需要稳定 dtype）
+    # dtype preparation (Numba needs a stable dtype)
     next_i32 = next_idx.astype(np.int32, copy=False)
     papp_f64 = p_applied.astype(np.float64, copy=False)
     defc_f64 = delta_efc.astype(np.float64, copy=False)
@@ -400,17 +400,17 @@ def step_c_optionB_fast_parallel(
     n_jobs=-1
 ):
     cell = system.pack.cell
-    soh_fixed = float(get_fixed_soh(cell))  # 你已有
+    soh_fixed = float(get_fixed_soh(cell))  # already defined
 
     soc_grid = np.linspace(float(cell.soc_min), float(cell.soc_max), soc_grid_size).astype(np.float32)
     actions = build_soc_dependent_actions(system, soc_grid, action_grid_size=action_grid_size, strict_boundary=True)
 
-    # 并行预计算（cell-level EFC）
+    # Parallel precomputation (cell-level EFC)
     next_idx, p_applied, delta_efc = precompute_tables_parallel_cell_efc(
         system, soc_grid, actions, soh_fixed, dt_s=dt_s, n_jobs=n_jobs, backend="loky"
     )
 
-    # λ 二分（矢量 DP）
+    # Bisection on lambda (vectorised DP)
     best = bisect_lambda_for_efc_budget_vectorized(
         test_df, system, soc_grid, actions, next_idx, p_applied, delta_efc,
         target_efc=target_efc, dt_s=dt_s,
@@ -421,7 +421,7 @@ def step_c_optionB_fast_parallel(
     dt_h = dt_s / 3600.0
     net_load = (test_df["Demand"].to_numpy(np.float64) - test_df["PV"].to_numpy(np.float64))
     price = test_df["Price"].to_numpy(np.float64)
-    baseline_cost = float(np.sum(price * net_load * dt_h))  # allow_export=True 时可为负/正
+    baseline_cost = float(np.sum(price * net_load * dt_h))  # may be negative or positive when allow_export=True
 
     summary = dict(
         lambda_star=float(best["lam"]),
@@ -442,19 +442,19 @@ def step_c_optionB_fast_parallel(
 
 def to_hourly_df_for_plotting(out, dt_s=3600, time_col="datetime_utc"):
     """
-    把 DP/RL/任意控制结果 out 转成 plot_battery_performance.py 可直接画图的格式：
-    - Demand, PV 必须存在（你的 test_df 已有）
-    - p_grid_kw, p_batt_applied_kw, soc 必须存在
-    - 额外补充 grid_cost, grid_cost_cum, grid_import_kwh, grid_export_kwh 便于其它图
+    Convert the output of DP/RL/any controller into the format that plot_battery_performance.py can plot directly:
+    - Demand and PV must be present (already available in your test_df)
+    - p_grid_kw, p_batt_applied_kw and soc must be present
+    - grid_cost, grid_cost_cum, grid_import_kwh and grid_export_kwh are added for the other plots
     """
     df = out.copy()
 
-    # 1) 统一时间列 dtype
+    # 1) Harmonise the dtype of the time column
     if time_col in df.columns and not pd.api.types.is_datetime64_any_dtype(df[time_col]):
         df[time_col] = pd.to_datetime(df[time_col])
 
-    # 2) 统一 SOC/功率列名（适配 pbp）
-    # 你的 DP 输出列名可能不同，这里做兼容
+    # 2) Harmonise the SOC/power column names (to suit pbp)
+    # Your DP output may use different column names, so both are accepted here
     if "soc" not in df.columns:
         if "SOC_opt" in df.columns:
             df["soc"] = df["SOC_opt"]
@@ -475,12 +475,12 @@ def to_hourly_df_for_plotting(out, dt_s=3600, time_col="datetime_utc"):
         if "Grid_P_opt_kW" in df.columns:
             df["p_grid_kw"] = df["Grid_P_opt_kW"]
         else:
-            # 如果没存 grid，按功率平衡补出来：grid = demand - pv + batt
+            # If grid was not stored, derive it from the power balance: grid = demand - pv + batt
             if not {"Demand", "PV"}.issubset(df.columns):
                 raise ValueError("Missing 'Demand'/'PV' to compute grid power.")
             df["p_grid_kw"] = df["Demand"].astype(float) - df["PV"].astype(float) + df["p_batt_applied_kw"].astype(float)
 
-    # 3) 计算电量与成本（供其它图使用）
+    # 3) Compute energies and costs (used by the other plots)
     dt_h = dt_s / 3600.0
     price = df["Price"].astype(float).to_numpy()
 
@@ -491,8 +491,8 @@ def to_hourly_df_for_plotting(out, dt_s=3600, time_col="datetime_utc"):
     df["grid_import_kwh"] = import_kwh
     df["grid_export_kwh"] = export_kwh
 
-    # buy price = sell price（你设定）
-    # 成本 = price * (import - export) = price * p_grid * dt_h
+    # buy price = sell price (as configured)
+    # cost = price * (import - export) = price * p_grid * dt_h
     df["grid_cost"] = price * p_grid * dt_h
     df["grid_cost_cum"] = np.cumsum(df["grid_cost"].to_numpy())
 

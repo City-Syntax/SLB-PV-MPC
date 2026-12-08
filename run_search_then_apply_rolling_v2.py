@@ -12,16 +12,16 @@ from theo_dp_core_v2 import (
 )
 from theoratical_limit_calculation import get_fixed_soh, build_global_actions, build_soc_dependent_actions
 
-# ========== 计算「下一天 action」时用到的数据（无校准时）==========
-# Step A 求当日 λ（bisect）:
-#   - df_day_dp: 当日 24h 的 Demand_Predicted, PV_Predicted, Price（仅预测）
-#   - system.soc: 当日开始时的 SOC（来自昨日仿真的 step，依赖昨日真实 Demand/PV + 昨日 p_plan）
-#   - system.pack.cell.efc_cycle: 当前累计 EFC（来自历史仿真）
+# ========== Data used when computing the "next day action" (without calibration) ==========
+# Step A: solve the daily lambda (bisection):
+#   - df_day_dp: the 24h Demand_Predicted, PV_Predicted and Price of the day (predictions only)
+#   - system.soc: SOC at the start of the day (from yesterday's simulation step, i.e. yesterday's actual Demand/PV and p_plan)
+#   - system.pack.cell.efc_cycle: current cumulative EFC (from the historical simulation)
 #   - EFC_budget_day: (EFC_remaining / days_remaining) * (1 - safety_margin)
-#   - lam_prev: 昨日得到的 λ（仅首日无；非首日用于 warm start 的 lam_init）
-# Step B 用 λ 求当日 p_plan（solve_for_lambda_numba）:
-#   - 同上 df_day_dp, system.soc, lam_star；DP 内部只用 test_df 的 Demand/PV/Price 和 lam
-# 因此 λ 由「满足 EFC 预算」决定；若两 run 历史 EFC 用量相近则 λ 相同；λ 很大时最优策略≈少用电池，与 net_load 几乎无关。
+#   - lam_prev: the lambda obtained yesterday (absent on the first day, used as lam_init for a warm start)
+# Step B: use lambda to obtain the daily p_plan (solve_for_lambda_numba):
+#   - the same df_day_dp, system.soc and lam_star; inside the DP only Demand/PV/Price of test_df and lam are used
+# Hence lambda is set by "meeting the EFC budget": if both runs used a similar historical EFC the lambda is the same, and for a large lambda the optimal policy uses the battery little, largely independent of net_load.
 
 def efc_budget_for_window(window_hours, life_years=5.0, efc_eol=300.0):
     life_hours = life_years * 365.0 * 24.0
@@ -29,24 +29,24 @@ def efc_budget_for_window(window_hours, life_years=5.0, efc_eol=300.0):
 
 def make_search_window_df(df, day_start, past_weeks=4, check_output=False):
     """
-    window = [day_start - past_weeks*7天, day_start + 1天)，即 [past_start, day_end) 左闭右开。
-    过去段（index < day_start）用真实 Demand/PV；未来一天（index >= day_start，含 day_start 当日 00:00~23:00）用 Predicted。
-    注意：窗口内过去占绝大部分（如 past_weeks=1 时约 87.5% 为真实数据），
-    校准得到的 λ 会强烈受真实负荷影响；零预测 run 若用此 λ，策略会趋近“少用电池”，
-    可能与完美预测 run 表现相似。做零预测对比时建议设 calib_every_days=None 试跑。
+    window = [day_start - past_weeks*7 days, day_start + 1 day), i.e. [past_start, day_end) left-closed and right-open.
+    The past part (index < day_start) uses the actual Demand/PV; the coming day (index >= day_start, covering 00:00~23:00 of day_start) uses the predictions.
+    Note: the past dominates the window (roughly 87.5% actual data when past_weeks=1),
+    so the calibrated lambda is strongly influenced by the actual load: if the zero-prediction run uses it, the policy drifts towards "use the battery little"
+    and may therefore look similar to the perfect-prediction run. For a zero-prediction comparison, try calib_every_days=None first.
     """
     past_start = day_start - pd.Timedelta(days=past_weeks * 7)
     day_end = day_start + pd.Timedelta(days=1)
-    # 左闭右闭：从 past_start 到 day_start 当日最后一小时 (day_end - 1h)
+    # Closed interval: from past_start to the last hour of day_start (day_end - 1h)
     w = df.loc[past_start: day_end - pd.Timedelta(hours=1)].copy()
 
-    # 关键：构造 DP 需要的 Demand/PV（历史用真实，未来一天用预测）
-    # index >= day_start 的行（含 day_start 00:00）视为「未来」，用 Predicted
+    # Key step: build the Demand/PV the DP needs (actual for the past, predicted for the coming day)
+    # Rows with index >= day_start (including 00:00 of day_start) count as "future" and use the predictions
     is_future = w.index >= day_start
     w["Demand_dp"] = np.where(is_future, w["Demand_Predicted"].values, w["Demand"].values)
     w["PV_dp"] = np.where(is_future, w["PV_Predicted"].values, w["PV"].values)
 
-    # DP core (theo_dp_core_v2) 需要 Buy_Price, Sell_Price；若 raw 只有 Price 则用同一列
+    # The DP core (theo_dp_core_v2) needs Buy_Price and Sell_Price; if raw only has Price, use it for both
     if "Buy_Price" in w.columns and "Sell_Price" in w.columns:
         out = w[["Demand_dp", "PV_dp", "Buy_Price", "Sell_Price"]].rename(
             columns={"Demand_dp": "Demand", "PV_dp": "PV"}
@@ -66,28 +66,28 @@ def make_search_window_df(df, day_start, past_weeks=4, check_output=False):
 
 
 def _check_search_window_out(out, w, day_start, is_future):
-    """校验 make_search_window_df 的 out：过去行=真实，未来行=预测；列名为 Demand, PV, Buy_Price, Sell_Price。"""
+    """Validate the out of make_search_window_df: past rows = actual, future rows = predicted; columns are Demand, PV, Buy_Price, Sell_Price."""
     assert list(out.columns) == ["Demand", "PV", "Buy_Price", "Sell_Price"], (
-        f"out 列名应为 Demand, PV, Buy_Price, Sell_Price，得到 {list(out.columns)}"
+        f"out should have the columns Demand, PV, Buy_Price, Sell_Price but got {list(out.columns)}"
     )
     past_mask = ~is_future
     if past_mask.any():
         np.testing.assert_array_almost_equal(
             out.loc[past_mask, "Demand"].values, w.loc[past_mask, "Demand"].values,
-            err_msg="过去段 out['Demand'] 应等于 w['Demand']（真实）"
+            err_msg="past part: out['Demand'] should equal w['Demand'] (actual)"
         )
         np.testing.assert_array_almost_equal(
             out.loc[past_mask, "PV"].values, w.loc[past_mask, "PV"].values,
-            err_msg="过去段 out['PV'] 应等于 w['PV']（真实）"
+            err_msg="past part: out['PV'] should equal w['PV'] (actual)"
         )
     if is_future.any():
         np.testing.assert_array_almost_equal(
             out.loc[is_future, "Demand"].values, w.loc[is_future, "Demand_Predicted"].values,
-            err_msg="未来段 out['Demand'] 应等于 w['Demand_Predicted']"
+            err_msg="future part: out['Demand'] should equal w['Demand_Predicted']"
         )
         np.testing.assert_array_almost_equal(
             out.loc[is_future, "PV"].values, w.loc[is_future, "PV_Predicted"].values,
-            err_msg="未来段 out['PV'] 应等于 w['PV_Predicted']"
+            err_msg="future part: out['PV'] should equal w['PV_Predicted']"
         )
 
 def make_future_day_dp_df(df, day_start):
@@ -115,9 +115,9 @@ def simulate_one_day_with_real_system(system, df_day_real, p_batt_request_kw, dt
     soc = np.zeros(n)
     p_grid = np.zeros(n)
     cost = np.zeros(n)
-    env_power_limit = np.zeros(n)           # 与请求同方向的 envelope 上限（兼容旧列）
-    env_power_limit_charge = np.zeros(n)    # 当前 SOC 下充电方向 envelope 上限 (kW)
-    env_power_limit_discharge = np.zeros(n) # 当前 SOC 下放电方向 envelope 上限 (kW, 正数)
+    env_power_limit = np.zeros(n)           # envelope limit in the same direction as the request (kept for compatibility)
+    env_power_limit_charge = np.zeros(n)    # charge-direction envelope limit at the current SOC (kW)
+    env_power_limit_discharge = np.zeros(n) # discharge-direction envelope limit at the current SOC (kW, positive)
     soc_power_limit = np.zeros(n)
     efc = np.zeros(n)
 
@@ -127,7 +127,7 @@ def simulate_one_day_with_real_system(system, df_day_real, p_batt_request_kw, dt
         buy_price = float(out["Buy_Price"].iloc[i])
         sell_price = float(out["Sell_Price"].iloc[i])
 
-        # 本步开始时的 SOC 下，充电/放电两个方向的 envelope 上限（便于诊断）
+        # envelope limits in both directions at the SOC at the start of this step (for diagnostics)
         env_power_limit_charge[i] = float(system.get_step_power_limit_kw("charge"))
         env_power_limit_discharge[i] = float(system.get_step_power_limit_kw("discharge"))
 
@@ -150,10 +150,10 @@ def simulate_one_day_with_real_system(system, df_day_real, p_batt_request_kw, dt
         # step_out = system.step(float(p_batt_request_kw[i]), dt_s=dt_s)
         p_app[i] = float(step_out["p_applied_sys_kw"])
         soc[i] = float(step_out["soc_after"])
-        env_power_limit[i] = float(step_out["p_envelope_limit_sys_kw"])  # 与请求同向
+        env_power_limit[i] = float(step_out["p_envelope_limit_sys_kw"])  # same direction as the request
         soc_power_limit[i] = float(step_out["p_soc_limit_sys_kw"])
 
-        # 电网功率 (kW)：正=从电网取电，负=向电网送电；成本 = 电价 × 功率 × 时长 (price·kW·h = 金额)
+        # Grid power (kW): positive = drawn from the grid, negative = exported to it; cost = price x power x duration (price * kW * h = money)
         pg = d - pv + p_app[i]
         p_grid[i] = pg
         if pg >= 0.0:
@@ -161,7 +161,7 @@ def simulate_one_day_with_real_system(system, df_day_real, p_batt_request_kw, dt
         else:
             cost[i] = -sell_price * (-pg) * dt_h
 
-        # 记录每个时间步后的累计等效全循环次数（cell 级）
+        # Record the cumulative equivalent full cycles (cell level) after each time step
         efc[i] = float(system.pack.cell.efc_cycle)
 
     out["p_batt_request_kw"] = p_batt_request_kw
@@ -175,12 +175,12 @@ def simulate_one_day_with_real_system(system, df_day_real, p_batt_request_kw, dt
     out["grid_cost"] = cost
     out["grid_cost_cum"] = np.cumsum(cost)
     out["soh"] = float(system.pack.cell.soh)
-    # 改为逐时记录累计 EFC，而不是整天一个常数
+    # Record the cumulative EFC hour by hour instead of one constant per day
     out["efc_cycle"] = efc
     return out
 
 def run_rolling_5y(
-    df_raw,  # 必须含列: datetime_utc, Demand, PV, Demand_Predicted, PV_Predicted, Price
+    df_raw,  # must contain the columns: datetime_utc, Demand, PV, Demand_Predicted, PV_Predicted, Price
     cache_dir,
     Ns, Np, N_series, N_parallel,
     start="2020-12-27",
@@ -199,24 +199,24 @@ def run_rolling_5y(
     allow_export=True,
     terminal_equal_init=True,
     n_jobs=-1,
-    debug_no_future_leak=False,  # 若 True：首日检查 DP 输入仅来自 Predicted，与 Actual 不同则断言
-    check_search_window=False,   # 若 True：校准时对 make_search_window_df 的 out 做自检（过去=真实，未来=预测）
-    use_calibrated_lambda_only=False,  # 若 True：禁用“每日 bisect 求 λ”，仅在校准日更新 λ，其余日直接用上次校准的 λ 生成次日策略
-    return_calibration_log=False,      # 若 True：同时返回 (res, calib_log_df)
+    debug_no_future_leak=False,  # if True: on the first day assert that the DP input comes only from the predictions
+    check_search_window=False,   # if True: self-check the out of make_search_window_df during calibration (past = actual, future = predicted)
+    use_calibrated_lambda_only=False,  # if True: skip the daily bisection on lambda; lambda is updated only on calibration days and reused on the other days
+    return_calibration_log=False,      # if True: also return (res, calib_log_df)
     control_mode = "da_mpc",
 ):
     """
-    滚动仿真：每日用 Demand_Predicted/PV_Predicted 做 DP 求 p_plan，再用真实 Demand/PV 做 step 算成本。
-    优化阶段绝不使用当日真实 Demand/PV，无未来信息泄露。
+    Rolling simulation: each day the DP uses Demand_Predicted/PV_Predicted to obtain p_plan, then the actual Demand/PV are stepped to compute the cost.
+    The optimisation stage never uses the actual Demand/PV of the day, so there is no look-ahead leakage.
 
-    若「零预测」与「完美预测」表现相同，可能原因与排查：
-    1) 校准 λ 被历史真实数据主导：每周校准用 make_search_window_df = 过去几周(真实) + 当日(预测)。
-       零预测时当日为 0，但窗口大部分是真实负荷，校准出的 λ 与完美预测时接近；
-       λ 很大时两 run 都倾向少用电池 → p_plan 都≈0 → 仿真成本相同。
-       排查：设 calib_every_days=None 关掉校准再跑，看两 run 是否拉开差距。
-    2) λ 过大导致策略都是「几乎不用电池」：两 run 的 p_batt_applied_kw 是否都接近 0？
-       排查：对比两 run 的 lambda_star、p_batt_applied_kw、efc_used；可试调大 EFC_EOL 或减小 safety_margin。
-    3) 动作/网格过粗导致策略被量化成相同：排查：看单日 out_dp['P_applied_opt_kW'] 是否在两种输入下明显不同。
+    If the "zero prediction" and "perfect prediction" runs perform identically, the likely causes and the corresponding checks are:
+    1) The calibrated lambda is dominated by historical actual data: the weekly calibration uses make_search_window_df = past weeks (actual) + the day (predicted).
+       With zero prediction the day itself is 0, but most of the window is actual load, so the calibrated lambda stays close to the perfect-prediction one;
+       for a large lambda both runs tend to use the battery little -> both p_plan are ~0 -> identical simulated cost.
+       Check: switch calibration off with calib_every_days=None and see whether the two runs separate.
+    2) An over-large lambda makes both policies "hardly use the battery": are both p_batt_applied_kw close to 0?
+       Check: compare lambda_star, p_batt_applied_kw and efc_used of the two runs; try increasing EFC_EOL or reducing safety_margin.
+    3) An action/grid that is too coarse quantises both policies to the same thing: check whether the single-day out_dp['P_applied_opt_kW'] clearly differs for the two inputs.
     """
 
     if control_mode not in ["da_mpc", "conventional_mpc"]:
@@ -230,8 +230,8 @@ def run_rolling_5y(
 
     system = build_system(cache_dir, Ns=Ns, Np=Np, N_series=N_series, N_parallel=N_parallel)
 
-    # 固定 SOH + 预计算表（只做一次：极大加速滚动）
-    # 使用与 SOC 相关的动作空间：soc_max 时只允许放电/零，soc_min 时只允许充电/零，避免边界选反方向
+    # Fixed SOH + precomputed tables (done once, which greatly speeds up the rolling loop)
+    # Use an SOC-dependent action space: at soc_max only discharge/zero and at soc_min only charge/zero, so a boundary state never picks the wrong direction
     cell = system.pack.cell
     soh_fixed = float(get_fixed_soh(cell))
     soc_grid = np.linspace(float(cell.soc_min), float(cell.soc_max), soc_grid_size).astype(np.float32)
@@ -241,38 +241,38 @@ def run_rolling_5y(
         system, soc_grid, actions, soh_fixed, dt_s=dt_s, n_jobs=n_jobs, backend="loky"
     )
 
-    # 日滚动
+    # Daily rolling loop
     days = pd.date_range(start=pd.to_datetime(start), end=pd.to_datetime(end), freq="D")
     all_days_out = []
     calib_log_rows = []
 
-    lam_prev = None   # 用来存前一天的 λ*
+    lam_prev = None   # stores the previous day's lambda*
 
     for day_idx, day_start in enumerate(days):
         # Set target EFC.
-        # === 读取真实累计 EFC ===
+        # === Read the actual cumulative EFC ===
         EFC_used_total = float(system.pack.cell.efc_cycle)
         EFC_remaining = max(EFC_EOL - EFC_used_total, 0.0)
 
-        # === 剩余天数 ===
+        # === Remaining days ===
         days_remaining = len(days) - day_idx
 
-        # === 今日硬预算 ===
+        # === Hard budget for today ===
         if days_remaining > 0:
             EFC_budget_day = (EFC_remaining / days_remaining) * (1.0 - safety_margin)
         else:
             EFC_budget_day = 0.0
 
         # -------------------------------------------------------------------------
-        # 计算「下一天 action」时用到的数据（无校准时）：
-        # (1) df_day_dp：当日 24h 的 Demand_Predicted, PV_Predicted, Price（仅预测，无当日真实负荷）
-        # (2) system.soc：当日开始时 SOC，来自昨日仿真的 system.step 结果（依赖昨日真实 Demand/PV + 昨日 p_plan）
-        # (3) system.pack.cell.efc_cycle：当前累计 EFC，来自历史仿真的 step（依赖历史真实 Demand/PV + 历史 p_plan）
-        # (4) EFC_budget_day = (EFC_remaining / days_remaining) * (1 - safety_margin)，用于 bisect 的 target_efc
-        # (5) lam_prev：昨日得到的 lam_star（昨日用昨日 df_day_dp 做 bisect 得到）
-        # 因此：λ 由「满足 EFC 预算」唯一决定；若两 run 历史 EFC 用量相近，则 λ 相同；λ 很大时最优策略≈少用电池，与 net_load 几乎无关 → 两 run 表现相同。
+        # Data used when computing the "next day action" (without calibration):
+        # (1) df_day_dp: the 24h Demand_Predicted, PV_Predicted and Price of the day (predictions only, no actual load of the day)
+        # (2) system.soc: SOC at the start of the day, from yesterday's system.step (depends on yesterday's actual Demand/PV and p_plan)
+        # (3) system.pack.cell.efc_cycle: current cumulative EFC from the historical steps (depends on the historical actual Demand/PV and p_plan)
+        # (4) EFC_budget_day = (EFC_remaining / days_remaining) * (1 - safety_margin), used as target_efc for the bisection
+        # (5) lam_prev: the lam_star obtained yesterday (by bisecting yesterday's df_day_dp)
+        # Hence lambda is fully determined by "meeting the EFC budget": if both runs used a similar historical EFC the lambda is the same, and for a large lambda the optimal policy uses the battery little, largely independent of net_load -> identical runs.
         # -------------------------------------------------------------------------
-        # 1) 当日 DP 输入：仅用 Demand_Predicted / PV_Predicted，无未来泄露
+        # 1) Daily DP input: Demand_Predicted / PV_Predicted only, no look-ahead leakage
         df_day_dp = make_future_day_dp_df(df, day_start)
 
         # # For Test ONLY:
@@ -312,9 +312,9 @@ def run_rolling_5y(
         
         else:
             # Control_mode = "da_mpc"
-            # === A) 求当日 λ（可选） ===
-            # 默认：每日用 bisect 求一个“日预算对应的 λ”，然后校准日可能再覆盖成“校准后的 λ”
-            # use_calibrated_lambda_only=True 时：禁用每日 bisect；仅在需要校准时更新 lam_prev；生成次日策略时直接用 lam_prev
+            # === A) Solve the daily lambda (optional) ===
+            # Default: every day bisect for the lambda matching the daily budget, which a calibration day may then overwrite with the calibrated lambda
+            # With use_calibrated_lambda_only=True: no daily bisection; lam_prev is updated only on calibration days and used directly for the next day's policy
             best_day = None
             if (not use_calibrated_lambda_only) or (lam_prev is None):
                 if day_idx == 0 or lam_prev is None:
@@ -343,28 +343,28 @@ def run_rolling_5y(
                     )
 
                 lam_star = float(best_day["lam"])
-                lam_calib = lam_star  # 非校准日沿用当日 λ
+                lam_calib = lam_star  # on non-calibration days keep the daily lambda
             else:
-                # 已经有“上次校准 λ”：先占位，后面若 do_calib 会更新 lam_star/lam_calib
+                # A "last calibrated lambda" already exists: placeholder here, updated below when do_calib is True
                 lam_star = float(lam_prev)
                 lam_calib = float(lam_prev)
 
-            # ====== B) weekly calibration: 用过去几周 + 明天（长窗口）校准 λ ======
-            # 只校准 lam_prev，让 λ 不被一天预测噪声带偏
+            # ====== B) weekly calibration: calibrate lambda on the past weeks + tomorrow (long window) ======
+            # Only lam_prev is calibrated so a single day of prediction noise cannot shift lambda
             do_calib = (calib_every_days is not None) and (calib_every_days > 0) and (day_idx % calib_every_days == 0)
 
             if do_calib:
                 df_win_long = make_search_window_df(df, day_start, past_weeks=past_weeks, check_output=check_search_window)
                 window_hours = len(df_win_long) * (dt_s / 3600.0)
 
-                # 关键：长窗口的 EFC 目标要按“每天预算 * 窗口长度/24”换算
+                # Key point: the EFC target of the long window is rescaled as "daily budget * window length / 24"
                 target_efc_long = float(EFC_budget_day) * (window_hours / 24.0)
 
                 best_calib = bisect_lambda_warm_start(
                     df_win_long, system, soc_grid, actions,
                     next_idx, p_applied, delta_efc,
                     target_efc=float(target_efc_long),
-                    lam_init=float(lam_star),          # 用今天的 λ 作为校准初值
+                    lam_init=float(lam_star),          # today's lambda as the initial value for the calibration
                     lam_expand=lam_expand_calib,
                     dt_s=dt_s,
                     terminal_equal_init=terminal_equal_init,
@@ -372,13 +372,13 @@ def run_rolling_5y(
                     max_iter=max_iter_calib,
                     tol=1e-3
                 )
-                lam_star = float(best_calib["lam"])   # 用校准后的 λ 覆盖
+                lam_star = float(best_calib["lam"])   # overwrite with the calibrated lambda
                 lam_calib = lam_star
 
             lam_prev = lam_star
 
 
-        # 2) 固定 λ*，只对未来一天（预测 demand/pv）求策略
+        # 2) Fix lambda* and solve the policy for the coming day only (predicted demand/pv)
         # df_day_dp = make_future_day_dp_df(df, day_start)
         efc_day, cost_day, out_dp = solve_for_lambda_numba(
             df_day_dp, system, soc_grid, actions, next_idx, p_applied, delta_efc,
@@ -386,7 +386,7 @@ def run_rolling_5y(
         )
         p_plan = out_dp["P_applied_opt_kW"].to_numpy(dtype=float)
 
-        # 3) 用真实电池模型 step 明天（真实 demand/pv）
+        # 3) Step the real battery model through tomorrow (actual demand/pv)
         price_cols = ["Buy_Price", "Sell_Price"] if "Buy_Price" in df.columns and "Sell_Price" in df.columns else ["Price"]
         df_day_real = df.loc[day_start: day_start + pd.Timedelta(days=1) - pd.Timedelta(hours=1)][
             ["Demand", "PV"] + price_cols + ["Demand_Predicted", "PV_Predicted"]
@@ -401,7 +401,7 @@ def run_rolling_5y(
         out_sim["lambda_calib"] = float(lam_calib)
         out_sim["target_efc_window"] = float(EFC_budget_day)
         out_sim["efc_used"] = EFC_used_total
-        # DP “日预算 bisect”阶段的 EFC（若禁用每日 bisect，则记为 NaN）
+        # EFC of the DP "daily budget bisection" stage (NaN when the daily bisection is disabled)
         out_sim["efc_used_window_dp"] = float(best_day["efc"]) if best_day is not None else float("nan")
         all_days_out.append(out_sim)
 

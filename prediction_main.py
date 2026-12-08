@@ -380,34 +380,34 @@ def create_sliding_window_sequences_for_lstm(data, window_size, target_col, feat
     - X: np.ndarray (N, T, F)
     - y: np.ndarray (N,)
     """
-    # 确保window_size是Python原生int类型，避免索引错误
+    # Make sure window_size is a native Python int to avoid indexing errors
     window_size = int(window_size)
     
-    # 确保DataFrame有整数位置索引（重置索引以避免索引类型问题）
+    # Make sure the DataFrame has an integer positional index (reset it to avoid index-type issues)
     if not isinstance(data.index, pd.RangeIndex):
         data = data.reset_index(drop=True)
     
-    # 获取列的整数位置索引，避免字符串列名导致的索引问题
-    # 确保所有列索引都是Python原生int类型，并转换为tuple以支持iloc索引
+    # Get the integer position of each column to avoid problems caused by string column names
+    # Make sure every column index is a native Python int and convert it to a tuple for iloc indexing
     feature_col_indices = tuple(int(data.columns.get_loc(col)) for col in feature_cols)
     target_col_idx = int(data.columns.get_loc(target_col))
     
-    # 将DataFrame转换为numpy数组以提高索引性能并避免类型问题
+    # Convert the DataFrame to a numpy array for faster indexing and to avoid type issues
     data_array = data.values
     
     X_list = []
     y_list = []
     data_len = len(data)
     for i in range(window_size, data_len):
-        # 确保所有索引都是Python原生int类型
+        # Make sure all indices are native Python ints
         start_idx = int(i - window_size)
         end_idx = int(i)
         
-        # 直接使用numpy数组索引，避免pandas索引问题
+        # Index the numpy array directly to avoid pandas indexing issues
         window_data = data_array[start_idx:end_idx, feature_col_indices]
         X_list.append(window_data)
         
-        # 获取目标值
+        # Fetch the target values
         target_value = data_array[end_idx, target_col_idx]
         y_list.append(float(target_value))
     
@@ -424,10 +424,10 @@ def prepare_lstm_data(data, window_size, target_col, feature_cols, scale=True):
     - x_scaler: fitted MinMaxScaler for X (or None)
     - y_scaler: fitted MinMaxScaler for y (or None)
     """
-    # 确保window_size是Python原生int类型
+    # Make sure window_size is a native Python int
     window_size = int(window_size)
     
-    # 确保传入的是DataFrame的副本，避免修改原始数据
+    # Work on a copy of the DataFrame so the original data is not modified
     if isinstance(data, pd.DataFrame):
         data = data.copy()
     
@@ -600,19 +600,19 @@ def split_train_test_lstm_dataset(
     - scalers: (x_scaler, y_scaler)
     - indices: dict with 'test_start_idx' to align back to original dataframe
     """
-    # 确保window_size和split_ratio是Python原生类型
+    # Make sure window_size and split_ratio are native Python types
     window_size = int(window_size)
     X_all, y_all, x_scaler, y_scaler = prepare_lstm_data(
         merged, window_size, target_col, feature_cols, scale=scale
     )
 
-    # 统一使用 RangeIndex，方便根据样本索引定位到原始 DataFrame 行
+    # Always use a RangeIndex so a sample index can be mapped back to its original DataFrame row
     if not isinstance(merged.index, pd.RangeIndex):
         merged = merged.reset_index(drop=True)
 
     total_samples = len(merged) - window_size
 
-    # 如果没有指定时间范围，使用原来的按比例划分逻辑
+    # If no time range is given, fall back to the original ratio-based split
     if train_start is None and train_end is None and test_end is None:
         split_ratio = float(split_ratio)
         split_idx = int(len(X_all) * split_ratio)
@@ -621,23 +621,23 @@ def split_train_test_lstm_dataset(
 
         test_start_idx = int(total_samples * split_ratio) + window_size
         
-        # 计算时间范围（如果 merged 有 datetime_utc 列）
+        # Work out the time ranges (only if merged has a datetime_utc column)
         result_dict = {"test_start_idx": test_start_idx}
         if 'datetime_utc' in merged.columns:
-            # 确保按时间排序
+            # Make sure the rows are sorted by time
             merged = merged.sort_values('datetime_utc').reset_index(drop=True)
             
-            # 训练集时间范围
+            # Time range of the training set
             train_input_start_idx = 0
             train_target_start_idx = window_size
             train_target_end_idx = split_idx + window_size - 1
             
-            # 测试集时间范围
+            # Time range of the test set
             test_input_start_idx = split_idx
             test_target_start_idx = split_idx + window_size
             test_target_end_idx = len(X_all) + window_size - 1
             
-            # 确保索引不越界
+            # Make sure the indices stay within range
             train_target_end_idx = min(train_target_end_idx, len(merged) - 1)
             test_target_end_idx = min(test_target_end_idx, len(merged) - 1)
             
@@ -654,13 +654,13 @@ def split_train_test_lstm_dataset(
         
         return X_train, y_train, X_test, y_test, (x_scaler, y_scaler), result_dict
 
-    # ===== 按指定时间范围划分 =====
+    # ===== Split by the given time ranges =====
     if 'datetime_utc' not in merged.columns:
         raise KeyError(
             "'datetime_utc' column is required in merged for date-based splitting."
         )
 
-    # 转成 pandas 时间类型
+    # Convert to pandas datetime
     if train_start is not None:
         train_start = pd.to_datetime(train_start)
     if train_end is not None:
@@ -668,13 +668,13 @@ def split_train_test_lstm_dataset(
     if test_end is not None:
         test_end = pd.to_datetime(test_end)
 
-    # 确保按时间排序
+    # Make sure the rows are sorted by time
     merged = merged.sort_values('datetime_utc').reset_index(drop=True)
 
-    # 找到训练集和测试集在原始 DataFrame 中的“目标值”行索引
+    # Locate the row indices of the training/test target values in the original DataFrame
     dt = merged['datetime_utc']
 
-    # 训练集：datetime_utc 在 [train_start, train_end] 之间
+    # Training set: datetime_utc within [train_start, train_end]
     if train_start is None or train_end is None:
         raise ValueError("For date-based splitting, both train_start and train_end must be provided.")
 
@@ -683,7 +683,7 @@ def split_train_test_lstm_dataset(
     if len(train_target_indices) == 0:
         raise ValueError("No training samples found in the specified train_start/train_end range.")
 
-    # 测试集：从 train_end 之后开始，到 test_end（如果给定） 或数据末尾
+    # Test set: from right after train_end up to test_end (if given) or the end of the data
     if test_end is not None:
         test_mask_data = (dt > train_end) & (dt <= test_end)
     else:
@@ -692,9 +692,9 @@ def split_train_test_lstm_dataset(
     if len(test_target_indices) == 0:
         raise ValueError("No test samples found in the specified range after train_end.")
 
-    # 将“目标值行索引”映射到滑动窗口样本索引：
-    # 在 create_sliding_window_sequences_for_lstm 中，
-    # 第 s 个样本的目标值来自原始 DataFrame 的行索引 (s + window_size)
+    # Map the target row indices onto sliding-window sample indices:
+    # Inside create_sliding_window_sequences_for_lstm,
+    # the target of sample s comes from row index (s + window_size) of the original DataFrame
     sample_indices = np.arange(total_samples, dtype=int)
     target_indices_from_samples = sample_indices + window_size
 
@@ -709,23 +709,23 @@ def split_train_test_lstm_dataset(
     X_train, y_train = X_all[train_sample_mask], y_all[train_sample_mask]
     X_test, y_test = X_all[test_sample_mask], y_all[test_sample_mask]
 
-    # 用于对齐回原始 DataFrame 的测试起始索引：第一个测试样本的目标值在 merged 中的行索引
+    # Test start index used to align back to the original DataFrame: merged row index of the first test target
     first_test_target_idx = int(target_indices_from_samples[test_sample_mask][0])
     
-    # 计算训练集和测试集的实际时间范围
-    # 训练集：第一个样本的输入窗口起始时间，最后一个样本的目标值时间
+    # Compute the actual time ranges of the training and test sets
+    # Training set: start time of the first sample's input window and target time of the last sample
     train_target_indices_actual = target_indices_from_samples[train_sample_mask]
     train_input_start_idx = int(train_target_indices_actual[0] - window_size)
     train_target_start_idx = int(train_target_indices_actual[0])
     train_target_end_idx = int(train_target_indices_actual[-1])
     
-    # 测试集：第一个样本的输入窗口起始时间，最后一个样本的目标值时间
+    # Test set: start time of the first sample's input window and target time of the last sample
     test_target_indices_actual = target_indices_from_samples[test_sample_mask]
     test_input_start_idx = int(test_target_indices_actual[0] - window_size)
     test_target_start_idx = int(test_target_indices_actual[0])
     test_target_end_idx = int(test_target_indices_actual[-1])
     
-    # 获取实际的时间戳
+    # Read the actual timestamps
     train_input_start_time = merged.iloc[train_input_start_idx]['datetime_utc']
     train_target_start_time = merged.iloc[train_target_start_idx]['datetime_utc']
     train_target_end_time = merged.iloc[train_target_end_idx]['datetime_utc']
@@ -1017,7 +1017,7 @@ def online_update_transformer(
     X_t = torch.from_numpy(X_new).float().to(device)
     y_t = torch.from_numpy(y_new).float().to(device)
 
-    # 小数据就直接全量；大一点就 mini-batch
+    # Small data is evaluated in one go; larger data is split into mini-batches
     N = X_t.size(0)
     for _ in range(int(steps)):
         perm = torch.randperm(N, device=device)
